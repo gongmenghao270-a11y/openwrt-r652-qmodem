@@ -49,7 +49,13 @@ import sys
 p = sys.argv[1]
 s = open(p, "r", encoding="utf-8").read()
 marker = 'mediatek_setup_interfaces()'
-idx = s.find('case "$1" in', s.find(marker))
+start = s.find(marker)
+idx = -1
+for pat in ('case $board in', 'case "$board" in', 'case "$1" in', 'case $1 in'):
+    pos = s.find(pat, start)
+    if pos != -1:
+        idx = pos
+        break
 if idx == -1:
     raise SystemExit("Could not locate case block in 02_network")
 insert_pos = s.find('\n', idx) + 1
