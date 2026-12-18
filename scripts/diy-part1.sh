@@ -1,7 +1,6 @@
 #!/bin/bash
 set -euo pipefail
 
-# Passed as $1 = repo root containing dts/, files/, scripts/, configs/
 REPO_ROOT="${1:-$GITHUB_WORKSPACE}"
 
 echo "=== [diy-part1] Adding QModem and PassWall feeds ==="
@@ -10,6 +9,11 @@ src-git qmodem https://github.com/FUjr/QModem.git;main
 src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main
 src-git passwall https://github.com/Openwrt-Passwall/openwrt-passwall.git;main
 EOF
+
+echo "=== [diy-part1] Cloning Argon theme and config packages ==="
+rm -rf package/luci-theme-argon package/luci-app-argon-config
+git clone --depth=1 -b master https://github.com/jerrykuku/luci-theme-argon.git package/luci-theme-argon
+git clone --depth=1 -b master https://github.com/jerrykuku/luci-app-argon-config.git package/luci-app-argon-config
 
 echo "=== [diy-part1] Injecting R652 (AlwayLink M01K43/M01K44) DTS ==="
 cp -f "$REPO_ROOT/dts/mt7981b-alwaylink-m01k43.dts" target/linux/mediatek/dts/mt7981b-alwaylink-m01k43.dts
@@ -80,6 +84,7 @@ if idx == -1:
 insert_pos = s.find('\n', idx) + 1
 entry = '''alwaylink,m01k43)
 \tucidef_set_led_default "status_blue" "STATUS_BLUE" "blue:status" "1"
+\tucidef_set_led_default "wifi" "WIFI" "blue:wlan" "1"
 \tucidef_set_led_netdev "wan" "WAN" "blue:wan" "wan" "link tx rx"
 \tucidef_set_led_netdev "lan2" "LAN2" "blue:lan-2" "lan2" "link tx rx"
 \tucidef_set_led_netdev "lan3" "LAN3" "blue:lan-3" "lan3" "link tx rx"
