@@ -43,7 +43,17 @@ jobs:
           git clone --depth=1 -b "${{ github.event.inputs.branch || 'openwrt-24.10' }}" \
             https://github.com/immortalwrt/immortalwrt.git openwrt
 
-      - name: Run diy-part1 (feeds, DTS, filogic.mk, 02_network, 01_leds)
+      - name: Restore ccache and dl cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            openwrt/dl
+            openwrt/.ccache
+          key: r652-filogic-${{ github.event.inputs.branch || 'openwrt-24.10' }}-${{ hashFiles('configs/r652_immortalwrt_24.10.config') }}
+          restore-keys: |
+            r652-filogic-${{ github.event.inputs.branch || 'openwrt-24.10' }}-
+
+      - name: Run diy-part1 (feeds, Argon, DTS, filogic.mk, 02_network, 01_leds)
         working-directory: openwrt
         run: |
           chmod +x "$GITHUB_WORKSPACE/scripts/diy-part1.sh"
@@ -58,7 +68,7 @@ jobs:
           ./scripts/feeds install -a -f -p passwall_packages
           ./scripts/feeds install -a -f -p passwall
 
-      - name: Run diy-part2 (LED daemon, top LED toggle, Chinese defaults, QSCAN fix)
+      - name: Run diy-part2 (solidified defaults, LED daemon, IPv6 relay, QModem UI/backend patches)
         working-directory: openwrt
         run: |
           chmod +x "$GITHUB_WORKSPACE/scripts/diy-part2.sh"
@@ -69,10 +79,9 @@ jobs:
         run: |
           cp -f "$GITHUB_WORKSPACE/configs/r652_immortalwrt_24.10.config" .config
           make defconfig
-          # Enforce SSL library conflict guard after defconfig
           sed -i 's/^CONFIG_PACKAGE_libustream-mbedtls=y/# CONFIG_PACKAGE_libustream-mbedtls is not set/' .config
           make defconfig
-          grep -E 'alwaylink_m01k43|qmodem|passwall|libustream|luci-ssl|ddns|upnp' .config || true
+          grep -E 'alwaylink_m01k43|argon|qmodem|passwall|libustream|luci-ssl|ddns|upnp|CCACHE' .config || true
 
       - name: Download packages
         working-directory: openwrt
@@ -96,6 +105,18 @@ jobs:
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: R652-ImmortalWrt-24.10-QModem
+          name: R652-ImmortalWrt-24.10-QModem-Argon
           path: artifacts/
           retention-days: 30
+
+      - name: Publish directly to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: r652-immortalwrt-24.10-run${{ github.run_number }}
+        run: |
+          gh release delete "$TAG" --repo "$GH_REPO" --yes 2>/dev/null || true
+          gh release create "$TAG" artifacts/* \
+            --repo "$GH_REPO" \
+            --title "PLERY R652 (M01K43/M01K44) ImmortalWrt 24.10 + QModem + Argon (Run #${{ github.run_number }})" \
+            --notes "Solidified build: Argon default theme, R652-2.4G/R652-5G (HE160), solid Wi-Fi LED, IPv6 Relay, HTTPS 443, QModem Unisoc serving-cell highlight & full-param Copy."
