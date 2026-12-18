@@ -7,8 +7,8 @@ REPO_ROOT="${1:-$GITHUB_WORKSPACE}"
 echo "=== [diy-part1] Adding QModem and PassWall feeds ==="
 cat >> feeds.conf.default << 'EOF'
 src-git qmodem https://github.com/FUjr/QModem.git;main
-src-git passwall_packages https://github.com/xiaorouji/openwrt-passwall-packages.git;main
-src-git passwall https://github.com/xiaorouji/openwrt-passwall.git;main
+src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main
+src-git passwall https://github.com/Openwrt-Passwall/openwrt-passwall.git;main
 EOF
 
 echo "=== [diy-part1] Injecting R652 (AlwayLink M01K43/M01K44) DTS ==="
