@@ -49,9 +49,12 @@ jobs:
           path: |
             openwrt/dl
             openwrt/.ccache
-          key: r652-filogic-${{ github.event.inputs.branch || 'openwrt-24.10' }}-${{ hashFiles('configs/r652_immortalwrt_24.10.config') }}
+          key: r652-filogic-v2-${{ github.event.inputs.branch || 'openwrt-24.10' }}-${{ hashFiles('configs/r652_immortalwrt_24.10.config') }}
           restore-keys: |
-            r652-filogic-${{ github.event.inputs.branch || 'openwrt-24.10' }}-
+            r652-filogic-v2-${{ github.event.inputs.branch || 'openwrt-24.10' }}-
+
+      - name: Clean stale Go mod cache to avoid geoview build errors
+        run: rm -rf openwrt/dl/go-mod-cache
 
       - name: Run diy-part1 (feeds, Argon, DTS, filogic.mk, 02_network, 01_leds)
         working-directory: openwrt
