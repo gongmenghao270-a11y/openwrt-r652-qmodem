@@ -79,21 +79,26 @@ set_signal_leds() {
 }
 
 find_at_port() {
-	# Prefer secondary AT port (/dev/ttyUSB4 in ECM mode, /dev/ttyUSB3 in NCM mode) to avoid colliding with QModem (/dev/ttyUSB2)
-	local p
-	for p in /dev/ttyUSB4 /dev/ttyUSB3 /dev/ttyUSB1; do
-		[ -c "$p" ] && { echo "$p"; return 0; }
+	local primary valid p
+	primary="$(uci -q get qmodem.@modem-device[0].at_port 2>/dev/null)"
+	valid="$(uci -q get qmodem.@modem-device[0].valid_at_ports 2>/dev/null)"
+	for p in $valid; do
+		if [ "$p" != "$primary" ] && [ -c "$p" ]; then
+			echo "$p"
+			return 0
+		fi
 	done
+	[ -c "$primary" ] && { echo "$primary"; return 0; }
 	return 1
 }
 
 query_servingcell() {
 	local port="$1" out=""
 	[ -c "$port" ] || return 1
-	if command -v sms_tool >/dev/null 2>&1; then
-		out="$(sms_tool -d "$port" at 'AT+QENG="servingcell"' 2>/dev/null)"
-	elif command -v tom_modem >/dev/null 2>&1; then
-		out="$(tom_modem -u -d "$port" -o a -c 'AT+QENG="servingcell"' 2>/dev/null)"
+	if command -v tom_modem >/dev/null 2>&1; then
+		out="$(tom_modem -u -d "$port" -o a -t 3 -c 'AT+QENG="servingcell"' 2>/dev/null)"
+	elif command -v sms_tool >/dev/null 2>&1; then
+		out="$(sms_tool -d "$port" -t 3 at 'AT+QENG="servingcell"' 2>/dev/null)"
 	fi
 	printf '%s\n' "$out"
 }
@@ -275,7 +280,16 @@ uci -q set firewall.@defaults[0].flow_offloading_hw='1'
 uci -q set firewall.@defaults[0].fullcone='1'
 uci -q commit firewall
 
-# 7. Enable R652 LED daemon
+# 7. Watchcat domestic ping target (prevent false reboot on unreachable 8.8.8.8 in China)
+if uci -q get watchcat.@watchcat[0] >/dev/null 2>&1; then
+	uci -q set watchcat.@watchcat[0].pinghosts='223.5.5.5'
+	uci -q commit watchcat
+fi
+
+# 8. Configure uboot-envtools for 4MB SPI-NOR u-boot-env (mtd1)
+printf '/dev/mtd1 0x0 0x10000 0x10000\n' > /etc/fw_env.config
+
+# 9. Enable R652 LED daemon
 chmod +x /usr/bin/r652-led-daemon /etc/init.d/r652-led /etc/rc.button/rfkill /etc/hotplug.d/iface/99-r652-ipv6-relay 2>/dev/null
 /etc/init.d/r652-led enable 2>/dev/null
 exit 0
@@ -593,5 +607,13 @@ for p in js_list:
         open(p, "w", encoding="utf-8").write(s)
         print("Patched config_advanced.js:", p)
 PYEOF
+
+echo "=== [diy-part2] Ensuring Argon cascade.css has .alert-message.fade-out transition (ImmortalWrt 24.10 popup close fix) ==="
+for css in $(find package/luci-theme-argon -name 'cascade.css' 2>/dev/null); do
+  if ! grep -q 'alert-message\.fade-out' "$css"; then
+    printf '\n.alert-message { transition: opacity 0.25s ease; }\n.alert-message.fade-out { opacity: 0; pointer-events: none; }\n' >> "$css"
+    echo "Patched Argon cascade.css: $css"
+  fi
+done
 
 echo "=== [diy-part2] Done ==="
