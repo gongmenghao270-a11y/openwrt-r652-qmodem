@@ -1,0 +1,21 @@
+#!/bin/sh
+# Alive LED Switch (GPIO 7, KEY_RFKILL) -> Toggle top status LED on/off (night mode)
+
+[ "$ACTION" = "released" ] || exit 0
+
+TOP_STATE_FILE="/etc/r652_top_led_off"
+LED_TOP_BLUE="/sys/class/leds/blue:status"
+LED_TOP_RED="/sys/class/leds/red:status-1"
+
+if [ -f "$TOP_STATE_FILE" ]; then
+	rm -f "$TOP_STATE_FILE"
+	[ -d "$LED_TOP_BLUE" ] && echo 1 > "$LED_TOP_BLUE/brightness" 2>/dev/null
+	logger -t r652-led "Top status LED enabled by Alive LED Switch"
+else
+	touch "$TOP_STATE_FILE"
+	[ -d "$LED_TOP_BLUE" ] && echo 0 > "$LED_TOP_BLUE/brightness" 2>/dev/null
+	[ -d "$LED_TOP_RED" ] && echo 0 > "$LED_TOP_RED/brightness" 2>/dev/null
+	logger -t r652-led "Top status LED disabled (night mode) by Alive LED Switch"
+fi
+
+exit 0
