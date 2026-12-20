@@ -14,6 +14,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    env:
+      SOURCE_BRANCH: ${{ github.event.inputs.branch || 'openwrt-24.10' }}
 
     steps:
       - name: Checkout R652 build repo
@@ -40,7 +42,8 @@ jobs:
 
       - name: Clone ImmortalWrt (${{ github.event.inputs.branch || 'openwrt-24.10' }})
         run: |
-          git clone --depth=1 -b "${{ github.event.inputs.branch || 'openwrt-24.10' }}" \
+          git check-ref-format --branch "$SOURCE_BRANCH" >/dev/null
+          git clone --depth=1 -b "$SOURCE_BRANCH" \
             https://github.com/immortalwrt/immortalwrt.git openwrt
 
       - name: Restore ccache and dl cache
@@ -49,7 +52,7 @@ jobs:
           path: |
             openwrt/dl
             openwrt/.ccache
-          key: r652-filogic-v2-${{ github.event.inputs.branch || 'openwrt-24.10' }}-${{ hashFiles('configs/r652_immortalwrt_24.10.config') }}
+          key: r652-filogic-v2-${{ github.event.inputs.branch || 'openwrt-24.10' }}-${{ hashFiles('configs/r652_immortalwrt_24.10.config', 'scripts/diy-part1.sh') }}
           restore-keys: |
             r652-filogic-v2-${{ github.event.inputs.branch || 'openwrt-24.10' }}-
 
@@ -62,16 +65,27 @@ jobs:
           chmod +x "$GITHUB_WORKSPACE/scripts/diy-part1.sh"
           "$GITHUB_WORKSPACE/scripts/diy-part1.sh" "$GITHUB_WORKSPACE"
 
-      - name: Update and install feeds
+      - name: Update, verify pinned QModem commit, and install feeds
         working-directory: openwrt
         run: |
           ./scripts/feeds update -a
+          QMODEM_COMMIT="cf4185da37e4b4c55d91508b359baaccb0ed8a86"
+          if [ "$(git -C feeds/qmodem rev-parse HEAD)" != "$QMODEM_COMMIT" ]; then
+            git -C feeds/qmodem fetch origin "$QMODEM_COMMIT"
+            git -C feeds/qmodem checkout --detach "$QMODEM_COMMIT"
+          fi
+          ACTUAL_QMODEM="$(git -C feeds/qmodem rev-parse HEAD)"
+          echo "Verified QModem HEAD: $ACTUAL_QMODEM"
+          if [ "$ACTUAL_QMODEM" != "$QMODEM_COMMIT" ]; then
+            echo "ERROR: QModem commit mismatch! Expected $QMODEM_COMMIT, got $ACTUAL_QMODEM"
+            exit 1
+          fi
           ./scripts/feeds install -a
           ./scripts/feeds install -a -f -p qmodem
           ./scripts/feeds install -a -f -p passwall_packages
           ./scripts/feeds install -a -f -p passwall
 
-      - name: Run diy-part2 (solidified defaults, LED daemon, IPv6 relay, QModem UI/backend patches)
+      - name: Run diy-part2 (solidified defaults, LED daemon, Watchcat guard, QModem patches)
         working-directory: openwrt
         run: |
           chmod +x "$GITHUB_WORKSPACE/scripts/diy-part2.sh"
@@ -84,6 +98,10 @@ jobs:
           make defconfig
           sed -i 's/^CONFIG_PACKAGE_libustream-mbedtls=y/# CONFIG_PACKAGE_libustream-mbedtls is not set/' .config
           make defconfig
+          if grep -q '^CONFIG_PACKAGE_libustream-mbedtls=y' .config; then
+            echo "ERROR: libustream-mbedtls is still enabled in .config"
+            exit 1
+          fi
           grep -E 'alwaylink_m01k43|argon|qmodem|passwall|libustream|luci-ssl|ddns|upnp|CCACHE' .config || true
 
       - name: Download packages
@@ -96,10 +114,39 @@ jobs:
         run: |
           make -j$(nproc) || make -j1 V=s
 
-      - name: Collect firmware images and SHA256SUMS
+      - name: Collect firmware images, verify UBI space budget, and generate BuildInfo + SHA256SUMS
         run: |
           mkdir -p artifacts
           cp -v openwrt/bin/targets/mediatek/filogic/*alwaylink_m01k43* artifacts/
+          SYSUP_BIN="$(ls artifacts/*-squashfs-sysupgrade.bin)"
+          FAC_BIN="$(ls artifacts/*-squashfs-factory.bin)"
+          SYSUP_BYTES="$(stat -c '%s' "$SYSUP_BIN")"
+          FAC_BYTES="$(stat -c '%s' "$FAC_BIN")"
+          # Conservative size cap based on Run #9. UBI/UBIFS overhead and bad blocks vary.
+          MAX_IMAGE_BYTES=39845888
+          if [ "$FAC_BYTES" -gt "$MAX_IMAGE_BYTES" ] || [ "$SYSUP_BYTES" -gt "$MAX_IMAGE_BYTES" ]; then
+            echo "ERROR: Image exceeds 38 MiB image cap ($MAX_IMAGE_BYTES bytes): factory=$FAC_BYTES sysupgrade=$SYSUP_BYTES"
+            exit 1
+          fi
+          KVER="$(grep -m1 '^kernel ' artifacts/*.manifest | awk '{print $3}' || echo 'unknown')"
+          cat > artifacts/R652-BuildInfo.txt << EOF
+          Device: PLERY R652 V1.2 (AlwayLink M01K43 / M01K44)
+          Firmware: ImmortalWrt ($SOURCE_BRANCH)
+          Build Run: #${{ github.run_number }} (Run ID: ${{ github.run_id }})
+          Build Date (UTC): $(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          R652 Repo Commit: ${{ github.sha }}
+          ImmortalWrt Commit: $(git -C openwrt rev-parse HEAD)
+          QModem Commit: $(git -C openwrt/feeds/qmodem rev-parse HEAD)
+          PassWall Commit: $(git -C openwrt/feeds/passwall rev-parse HEAD)
+          PassWall-Packages Commit: $(git -C openwrt/feeds/passwall_packages rev-parse HEAD)
+          Argon Theme Commit: $(git -C openwrt/package/luci-theme-argon rev-parse HEAD)
+          Argon Config Commit: $(git -C openwrt/package/luci-app-argon-config rev-parse HEAD)
+          Kernel Package Version: ${KVER}
+          Sysupgrade Size: ${SYSUP_BYTES} bytes ($((SYSUP_BYTES / 1024)) KiB)
+          Factory UBI Size: ${FAC_BYTES} bytes ($((FAC_BYTES / 1024)) KiB)
+          Estimated UBI headroom: $(((56115200 - FAC_BYTES) / 1024)) KiB (rough estimate only, check /overlay on device)
+          EOF
+          cat artifacts/R652-BuildInfo.txt
           (cd artifacts && sha256sum * > SHA256SUMS.txt)
           ls -lh artifacts/
 
@@ -116,8 +163,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: r652-immortalwrt-24.10-run${{ github.run_number }}
         run: |
-          gh release delete "$TAG" --repo "$GH_REPO" --yes 2>/dev/null || true
+          [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && git check-ref-format "refs/tags/$TAG" || exit 1
+          TAG_REFS="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')"
+          if grep -Fxq "refs/tags/$TAG" <<< "$TAG_REFS" || gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "ERROR: Release tag $TAG already exists; refusing to overwrite existing release."
+            exit 1
+          fi
           gh release create "$TAG" artifacts/* \
             --repo "$GH_REPO" \
+            --target "${{ github.sha }}" \
             --title "PLERY R652 (M01K43/M01K44) ImmortalWrt 24.10 + QModem + Argon (Run #${{ github.run_number }})" \
-            --notes "Run #${{ github.run_number }}: IPv6 EXTENDPREFIX=0 + native odhcpd Relay single-owner fix (zero RS/RA loop), modem_dial.sh spin/rdisc6/SIM-PIN/IPv6-only fixes, quectel.sh Unisoc LTE/NSA/ARFCN/lock-readback fixes, HAProxy disabled by default, Watchcat dual-target, LED debounce/hysteresis, Argon + Chinese UI + R652-2.4G/5G HE160."
+            --notes-file artifacts/R652-BuildInfo.txt

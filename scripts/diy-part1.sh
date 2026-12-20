@@ -3,9 +3,9 @@ set -euo pipefail
 
 REPO_ROOT="${1:-$GITHUB_WORKSPACE}"
 
-echo "=== [diy-part1] Adding QModem and PassWall feeds ==="
+echo "=== [diy-part1] Adding QModem (pinned cf4185d) and PassWall feeds ==="
 cat >> feeds.conf.default << 'EOF'
-src-git qmodem https://github.com/FUjr/QModem.git;main
+src-git qmodem https://github.com/FUjr/QModem.git^cf4185da37e4b4c55d91508b359baaccb0ed8a86
 src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main
 src-git passwall https://github.com/Openwrt-Passwall/openwrt-passwall.git;main
 EOF

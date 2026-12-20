@@ -1,0 +1,253 @@
+#!/bin/sh
+# R652 (M01K43/M01K44) LED status daemon (Run #10)
+# Top status LED: blue:status (GPIO 5) + red:status-1 (GPIO 6), toggleable via Alive LED Switch (GPIO 7)
+# 4G/5G signal LEDs: 5G Blue (GPIO 11), 5G Yellow (GPIO 12), 4G Blue (GPIO 13), 4G Yellow (GPIO 10)
+
+LED_BASE="/sys/class/leds"
+LED_TOP_BLUE="$LED_BASE/blue:status"
+LED_TOP_RED="$LED_BASE/red:status-1"
+LED_4G_YELLOW="$LED_BASE/yellow:indicator-0"
+LED_5G_BLUE="$LED_BASE/blue:indicator-1"
+LED_5G_YELLOW="$LED_BASE/yellow:indicator-2"
+LED_4G_BLUE="$LED_BASE/blue:indicator-3"
+
+TOP_STATE_FILE="/etc/r652_top_led_off"
+WATCHCAT_STATE_FILE="/var/run/r652-watchcat.state"
+INTERVAL="${1:-15}"
+
+FAIL_COUNT=0
+LAST_NET_STATE="offline"
+LAST_SIG_RAT="NONE"
+LAST_SIG_QUAL=""
+SIG_STALE_COUNT=0
+
+set_led() {
+	local dir="$1" val="$2"
+	[ -d "$dir" ] || return 0
+	echo none > "$dir/trigger" 2>/dev/null
+	echo "$val" > "$dir/brightness" 2>/dev/null
+}
+
+set_top_led() {
+	local mode="$1"
+	if [ -f "$TOP_STATE_FILE" ]; then
+		set_led "$LED_TOP_BLUE" 0
+		set_led "$LED_TOP_RED" 0
+		return 0
+	fi
+	case "$mode" in
+	online)
+		set_led "$LED_TOP_BLUE" 1
+		set_led "$LED_TOP_RED" 0
+		;;
+	connecting)
+		set_led "$LED_TOP_BLUE" 1
+		set_led "$LED_TOP_RED" 1
+		;;
+	*)
+		set_led "$LED_TOP_BLUE" 0
+		set_led "$LED_TOP_RED" 1
+		;;
+	esac
+}
+
+is_valid_rsrp() {
+	local v="$1"
+	[ -n "$v" ] && [ "$v" -eq "$v" ] 2>/dev/null || return 1
+	[ "$v" -le -30 ] && [ "$v" -ge -150 ]
+}
+
+set_signal_leds() {
+	local rat="$1" rsrp="$2" qual=""
+	set_led "$LED_4G_BLUE" 0
+	set_led "$LED_4G_YELLOW" 0
+	set_led "$LED_5G_BLUE" 0
+	set_led "$LED_5G_YELLOW" 0
+
+	# Hysteresis: upgrade to good at >= -92 dBm, downgrade to fair at <= -98 dBm
+	if is_valid_rsrp "$rsrp"; then
+		if [ "$LAST_SIG_QUAL" = "good" ]; then
+			if [ "$rsrp" -le -98 ]; then qual="fair"; else qual="good"; fi
+		elif [ "$LAST_SIG_QUAL" = "fair" ]; then
+			if [ "$rsrp" -ge -92 ]; then qual="good"; else qual="fair"; fi
+		else
+			if [ "$rsrp" -ge -95 ]; then qual="good"; else qual="fair"; fi
+		fi
+		LAST_SIG_QUAL="$qual"
+	else
+		qual="fair"
+		LAST_SIG_QUAL=""
+	fi
+
+	case "$rat" in
+	5G)
+		LAST_SIG_RAT="5G"
+		if [ "$qual" = "good" ]; then
+			set_led "$LED_5G_BLUE" 1
+		else
+			set_led "$LED_5G_YELLOW" 1
+		fi
+		;;
+	4G)
+		LAST_SIG_RAT="4G"
+		if [ "$qual" = "good" ]; then
+			set_led "$LED_4G_BLUE" 1
+		else
+			set_led "$LED_4G_YELLOW" 1
+		fi
+		;;
+	*)
+		LAST_SIG_RAT="NONE"
+		LAST_SIG_QUAL=""
+		;;
+	esac
+}
+
+find_secondary_at_port() {
+	local primary valid p
+	primary="$(uci -q get qmodem.@modem-device[0].at_port 2>/dev/null)"
+	[ -n "$primary" ] || return 1
+	valid="$(uci -q get qmodem.@modem-device[0].valid_at_ports 2>/dev/null)"
+	for p in $valid; do
+		if [ "$p" != "$primary" ] && [ -c "$p" ]; then
+			echo "$p"
+			return 0
+		fi
+	done
+	# Do not preempt primary AT port when only one AT port exists
+	return 1
+}
+
+query_servingcell() {
+	local port="$1" port_key="" lockfile="" out="" rc=0
+	[ -c "$port" ] || return 1
+	# Match QModem modem_util.sh at() lock naming: /var/lock/qmodem-at-<port_key>.lock
+	port_key="$(printf '%s' "$port" | tr -c 'A-Za-z0-9_' '_')"
+	mkdir -p /var/lock
+	lockfile="/var/lock/qmodem-at-${port_key}.lock"
+	if command -v flock >/dev/null 2>&1; then
+		out="$(
+			exec 6>"$lockfile"
+			flock -n 6 || { echo "__BUSY__"; exit 0; }
+			if command -v tom_modem >/dev/null 2>&1; then
+				tom_modem -u -d "$port" -o a -t 3 -c 'AT+QENG="servingcell"' 2>/dev/null
+			elif command -v sms_tool >/dev/null 2>&1; then
+				sms_tool -d "$port" -t 3 at 'AT+QENG="servingcell"' 2>/dev/null
+			fi
+		)"
+	else
+		return 1
+	fi
+	printf '%s\n' "$out"
+}
+
+check_online() {
+	local has_v4=0 has_v6=0
+	if ip -4 route show default 2>/dev/null | grep -q 'via\|dev'; then
+		has_v4=1
+		if ping -4 -c 1 -W 1 223.5.5.5 >/dev/null 2>&1 || ping -4 -c 1 -W 1 119.29.29.29 >/dev/null 2>&1; then
+			echo "online"
+			return 0
+		fi
+	fi
+	# Compatible with source-restricted IPv6 default routes ("default from P/64 via fe80::... dev usb0")
+	if ip -6 route show default 2>/dev/null | grep -q 'via\|dev'; then
+		has_v6=1
+		if ping -6 -c 1 -W 1 2400:3200::1 >/dev/null 2>&1 || ping -6 -c 1 -W 1 240c::6666 >/dev/null 2>&1; then
+			echo "online"
+			return 0
+		fi
+	fi
+	if [ "$has_v4" -eq 1 ] || [ "$has_v6" -eq 1 ]; then
+		echo "connecting"
+	else
+		echo "offline"
+	fi
+}
+
+parse_serving_signal() {
+	# Outputs "<RAT>|<RSRP>" where RAT is 5G, 4G, or NONE
+	local raw="$1" line clean f1 f3 rsrp="" rat="NONE" lte_rsrp=""
+	while IFS= read -r line; do
+		case "$line" in
+		*+QENG:*)
+			clean="$(printf '%s\n' "$line" | sed 's/.*+QENG:[[:space:]]*//' | tr -d '"\r')"
+			f1="$(printf '%s\n' "$clean" | awk -F',' '{print $1}')"
+			f3="$(printf '%s\n' "$clean" | awk -F',' '{print $3}')"
+			if [ "$f1" = "servingcell" ] && [ "$f3" = "NR5G-SA" ]; then
+				rsrp="$(printf '%s\n' "$clean" | awk -F',' '{print $13}' | tr -d '[:space:]')"
+				rat="5G"
+				break
+			elif [ "$f1" = "NR5G-NSA" ]; then
+				rsrp="$(printf '%s\n' "$clean" | awk -F',' '{print $5}' | tr -d '[:space:]')"
+				rat="5G"
+				break
+			elif [ "$f1" = "servingcell" ] && [ "$f3" = "LTE" ]; then
+				# Standalone LTE: field 14 is RSRP (field 12 is DL_bw)
+				lte_rsrp="$(printf '%s\n' "$clean" | awk -F',' '{print $14}' | tr -d '[:space:]')"
+				rat="4G"
+			elif [ "$f1" = "LTE" ]; then
+				# EN-DC LTE anchor line: field 12 is RSRP
+				lte_rsrp="$(printf '%s\n' "$clean" | awk -F',' '{print $12}' | tr -d '[:space:]')"
+				[ "$rat" = "NONE" ] && rat="4G"
+			fi
+			;;
+		esac
+	done << EOF
+$raw
+EOF
+	if [ "$rat" = "4G" ] && [ -z "$rsrp" ]; then
+		rsrp="$lte_rsrp"
+	fi
+	printf '%s|%s\n' "$rat" "$rsrp"
+}
+
+while true; do
+	raw_state="$(check_online)"
+	if [ "$raw_state" = "online" ]; then
+		FAIL_COUNT=0
+		LAST_NET_STATE="online"
+		# Reset Watchcat recovery streak counter once network is healthy
+		[ -f "$WATCHCAT_STATE_FILE" ] && rm -f "$WATCHCAT_STATE_FILE" 2>/dev/null
+	else
+		if [ "$LAST_NET_STATE" = "online" ]; then
+			FAIL_COUNT=$((FAIL_COUNT + 1))
+			if [ "$FAIL_COUNT" -ge 3 ]; then
+				LAST_NET_STATE="$raw_state"
+			fi
+		else
+			LAST_NET_STATE="$raw_state"
+		fi
+	fi
+	set_top_led "$LAST_NET_STATE"
+
+	at_port="$(find_secondary_at_port || true)"
+	if [ -n "$at_port" ]; then
+		raw="$(query_servingcell "$at_port")"
+		if [ "$raw" = "__BUSY__" ] || [ -z "$raw" ]; then
+			SIG_STALE_COUNT=$((SIG_STALE_COUNT + 1))
+			if [ "$SIG_STALE_COUNT" -ge 4 ]; then
+				set_signal_leds "NONE" ""
+			fi
+		else
+			parsed="$(parse_serving_signal "$raw")"
+			sig_rat="${parsed%%|*}"
+			sig_rsrp="${parsed#*|}"
+			if { [ "$sig_rat" = "5G" ] || [ "$sig_rat" = "4G" ]; } && is_valid_rsrp "$sig_rsrp"; then
+				SIG_STALE_COUNT=0
+				set_signal_leds "$sig_rat" "$sig_rsrp"
+			elif [ "$sig_rat" = NONE ] && printf '%s\n' "$raw" | grep -Eq 'servingcell.*(SEARCH|LIMSRV)'; then
+				SIG_STALE_COUNT=0
+				set_signal_leds "NONE" ""
+			else
+				SIG_STALE_COUNT=$((SIG_STALE_COUNT + 1))
+				[ "$SIG_STALE_COUNT" -ge 4 ] && set_signal_leds "NONE" ""
+			fi
+		fi
+	else
+		SIG_STALE_COUNT=$((SIG_STALE_COUNT + 1))
+		[ "$SIG_STALE_COUNT" -ge 4 ] && set_signal_leds "NONE" ""
+	fi
+
+	sleep "$INTERVAL"
+done
