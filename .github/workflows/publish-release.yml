@@ -4,13 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: 'Workflow Run ID containing R652-ImmortalWrt-24.10-QModem'
+        description: 'Workflow Run ID containing R652-ImmortalWrt-24.10-QModem-Argon'
         required: true
-        default: '50211797137'
       tag_name:
-        description: 'Release tag name'
+        description: 'Release tag name (e.g. r652-immortalwrt-24.10-run9)'
         required: true
-        default: 'r652-immortalwrt-24.10-run4'
 
 permissions:
   actions: read
@@ -20,11 +18,11 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Download compiled artifact from Run ${{ github.event.inputs.run_id || '50211797137' }}
+      - name: Download compiled artifact from Run ${{ github.event.inputs.run_id }}
         uses: actions/download-artifact@v4
         with:
-          name: R652-ImmortalWrt-24.10-QModem
-          run-id: ${{ github.event.inputs.run_id || '50211797137' }}
+          name: R652-ImmortalWrt-24.10-QModem-Argon
+          run-id: ${{ github.event.inputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: release-files
 
@@ -35,10 +33,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.event.inputs.tag_name || 'r652-immortalwrt-24.10-run4' }}
+          TAG: ${{ github.event.inputs.tag_name }}
         run: |
-          gh release delete "$TAG" --repo "$GH_REPO" --yes 2>/dev/null || true
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "ERROR: Release tag $TAG already exists. Choose a new tag."
+            exit 1
+          fi
           gh release create "$TAG" release-files/* \
             --repo "$GH_REPO" \
-            --title "PLERY R652 (M01K43/M01K44) ImmortalWrt 24.10 + QModem" \
-            --notes "Published from Actions Run ${{ github.event.inputs.run_id || '50211797137' }} (no recompile needed)."
+            --title "PLERY R652 (M01K43/M01K44) ImmortalWrt 24.10 + QModem + Argon (${TAG})" \
+            --notes "Published from Actions Run ${{ github.event.inputs.run_id }} (no recompile needed)."
