@@ -90,7 +90,6 @@ jobs:
         working-directory: openwrt
         run: |
           make download -j8
-          find dl -size -1024c -exec ls -l {} \; -exec rm -f {} \;
 
       - name: Compile firmware
         working-directory: openwrt
@@ -101,7 +100,6 @@ jobs:
         run: |
           mkdir -p artifacts
           cp -v openwrt/bin/targets/mediatek/filogic/*alwaylink_m01k43* artifacts/
-          cp -v "$GITHUB_WORKSPACE/flash/platform.sh" artifacts/
           (cd artifacts && sha256sum * > SHA256SUMS.txt)
           ls -lh artifacts/
 
@@ -122,4 +120,4 @@ jobs:
           gh release create "$TAG" artifacts/* \
             --repo "$GH_REPO" \
             --title "PLERY R652 (M01K43/M01K44) ImmortalWrt 24.10 + QModem + Argon (Run #${{ github.run_number }})" \
-            --notes "Solidified build: Argon default theme, R652-2.4G/R652-5G (HE160), solid Wi-Fi LED, IPv6 Relay, HTTPS 443, QModem Unisoc serving-cell highlight & full-param Copy."
+            --notes "Run #${{ github.run_number }}: IPv6 EXTENDPREFIX=0 + native odhcpd Relay single-owner fix (zero RS/RA loop), modem_dial.sh spin/rdisc6/SIM-PIN/IPv6-only fixes, quectel.sh Unisoc LTE/NSA/ARFCN/lock-readback fixes, HAProxy disabled by default, Watchcat dual-target, LED debounce/hysteresis, Argon + Chinese UI + R652-2.4G/5G HE160."
