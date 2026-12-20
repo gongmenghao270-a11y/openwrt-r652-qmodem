@@ -1,0 +1,79 @@
+#!/bin/sh
+# Solidified factory-reset defaults for PLERY R652 (AlwayLink M01K43 / M01K44) - Run #10
+
+# 1. Chinese UI + Default Argon Theme
+uci -q set luci.main.lang='zh_cn'
+uci -q set luci.main.mediaurlbase='/luci-static/argon'
+uci -q set luci.themes.Argon='/luci-static/argon'
+uci -q commit luci
+
+# 2. Hostname, Timezone & Solid-On Wi-Fi LED (A10: reuse board.d/01_leds system.led_wifi)
+uci -q set system.@system[0].hostname='R652'
+uci -q set system.@system[0].zonename='Asia/Shanghai'
+uci -q set system.@system[0].timezone='CST-8'
+uci -q delete system.led_wifi_solid
+uci -q set system.led_wifi.trigger='default-on'
+uci -q commit system
+
+# 3. Separate 2.4G / 5G SSIDs + CN + 5G HE160 out of the box (open Wi-Fi kept per owner preference)
+if uci -q get wireless.radio0 >/dev/null 2>&1; then
+	uci -q set wireless.radio0.country='CN'
+	uci -q set wireless.radio0.htmode='HE20'
+	uci -q set wireless.radio0.disabled='0'
+	uci -q set wireless.default_radio0.ssid='R652-2.4G'
+fi
+if uci -q get wireless.radio1 >/dev/null 2>&1; then
+	uci -q set wireless.radio1.country='CN'
+	uci -q set wireless.radio1.channel='36'
+	uci -q set wireless.radio1.htmode='HE160'
+	uci -q set wireless.radio1.disabled='0'
+	uci -q set wireless.default_radio1.ssid='R652-5G'
+fi
+uci -q commit wireless
+
+# 4. modem_dial.sh owns LAN Relay only while its upstream master is active.
+# Leave initial LAN settings unchanged until the modem selects IPv6.
+
+# 5. Dual HTTP(80) + HTTPS(443) with EC P-256 self-signed cert
+if [ ! -f /etc/uhttpd.crt ] || [ ! -f /etc/uhttpd.key ]; then
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -days 3650 -nodes \
+		-keyout /etc/uhttpd.key -out /etc/uhttpd.crt -subj "/CN=R652.lan" 2>/dev/null
+fi
+uci -q delete uhttpd.main.listen_https
+uci -q add_list uhttpd.main.listen_https='0.0.0.0:443'
+uci -q add_list uhttpd.main.listen_https='[::]:443'
+uci -q set uhttpd.main.redirect_https='0'
+uci -q commit uhttpd
+
+# 6. MediaTek MT7981B Software + Hardware Flow Offloading + FullCone
+uci -q set firewall.@defaults[0].flow_offloading='1'
+uci -q set firewall.@defaults[0].flow_offloading_hw='1'
+uci -q set firewall.@defaults[0].fullcone='1'
+uci -q commit firewall
+
+# 7. Watchcat (A8): dual-stack targets + 60s check + 60m threshold + non-reboot bounded recovery script
+if uci -q get watchcat.@watchcat[0] >/dev/null 2>&1; then
+	uci -q set watchcat.@watchcat[0].mode='run_script'
+	uci -q set watchcat.@watchcat[0].script='/usr/bin/r652-watchcat-recover'
+	uci -q set watchcat.@watchcat[0].pinghosts='223.5.5.5 119.29.29.29 2400:3200::1 240c::6666'
+	uci -q set watchcat.@watchcat[0].addressfamily='any'
+	uci -q set watchcat.@watchcat[0].pingperiod='60s'
+	uci -q set watchcat.@watchcat[0].period='60m'
+	uci -q delete watchcat.@watchcat[0].interface
+	uci -q commit watchcat
+fi
+
+# 8. Disable standalone HAProxy sample service (prevents 6x boot crash loop on deprecated 'mode health')
+if [ -x /etc/init.d/haproxy ]; then
+	/etc/init.d/haproxy disable 2>/dev/null || true
+	/etc/init.d/haproxy stop 2>/dev/null || true
+fi
+
+# 9. Configure uboot-envtools for 4MB SPI-NOR u-boot-env (mtd1)
+printf '/dev/mtd1 0x0 0x10000 0x10000\n' > /etc/fw_env.config
+
+# 10. Clean up legacy hotplug if upgrading with keep-config, and enable LED daemon
+rm -f /etc/hotplug.d/iface/99-r652-ipv6-relay
+chmod +x /usr/bin/r652-led-daemon /usr/bin/r652-watchcat-recover /etc/init.d/r652-led /etc/rc.button/rfkill 2>/dev/null
+/etc/init.d/r652-led enable 2>/dev/null
+exit 0
