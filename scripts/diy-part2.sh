@@ -660,9 +660,28 @@ r652_response = r'''qnwlock_at_status(){
         END { print fail ? fail : (!last ? "empty" : (last=="OK" && ok==1 ? "ok" : "unknown")) }'
 }
 
+qnwlock_cmd_status(){
+    # Scoped to Unisoc QNWLOCK lock/unlock/readback/boot-restore paths:
+    # requires exactly one standalone OK, rejects ERROR/NO CARRIER/TIMEOUT/BUSY/empty/duplicate OK,
+    # and tolerates recognized asynchronous URC lines emitted after OK.
+    printf '%s\n' "$1" | awk '
+        { sub(/\r$/, ""); sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+        NF {
+            seen=1; line=toupper($0)
+            if (line ~ /TIMEOUT|TIMED OUT/) fail="timeout"
+            if (line ~ /BUSY|RESOURCE TEMPORARILY UNAVAILABLE/) fail="busy"
+            if (line ~ /ERROR|NO CARRIER/) fail="error"
+            if ($0=="OK") { ok++; next }
+            if (ok>=1) {
+                if (line !~ /^(\+(C5GREG|CEREG|CREG|CGREG|CGEV|QIND|QNETDEVSTATUS|QCSQ|QENG|QUSIM|QNWINFO|CSQ|CPIN|QNWLOCK):|NO SERVICE$|RDY$|POWERED DOWN$)/) bad_tail=1
+            }
+        }
+        END { print fail ? fail : (!seen ? "empty" : (ok==1 && !bad_tail ? "ok" : "unknown")) }'
+}
+
 parse_unisoc_qnwlock_readback(){
     # state|first_freq|first_pci|comma-separated pairs|display. Never mix domains.
-    [ "$(qnwlock_at_status "$1")" = ok ] || { echo 'unknown||||'; return; }
+    [ "$(qnwlock_cmd_status "$1")" = ok ] || { echo 'unknown||||'; return; }
     printf '%s\n' "$1" | awk -F, -v domain="$2" '
         function trim(v) { sub(/^[[:space:]]+/,"",v); sub(/[[:space:]]+$/,"",v); return v }
         /^[[:space:]]*\+QNWLOCK:/ {
@@ -744,7 +763,10 @@ r652_boot_locked(){
     fi
     [ "$cur" = "$saved" ] || return 1
     response=$(r652_send "$cmd") || return 1
-    [ "$(qnwlock_at_status "$response")" = ok ] || return 1
+    case "$(qnwlock_cmd_status "$response")" in
+        ok|unknown) ;;
+        *) return 1 ;;
+    esac
     response=$(r652_send "AT+QNWLOCK=\"$domain\"") || return 1
     rb=$(parse_unisoc_qnwlock_readback "$response" "$domain")
     [ "${rb%%|*}" = locked ] && [ "$(printf '%s\n' "$rb" | cut -d'|' -f4)" = "${tail%,*}:${tail#*,}" ] || return 1
@@ -2110,14 +2132,18 @@ new_lockcell_unisoc = r'''lockcell_unisoc(){
         res1="$(cmd_qnwlock_unlock "$at_port" "common/5g")" || res1=ERROR
         res2="$(cmd_qnwlock_unlock "$at_port" "common/lte")" || res2=ERROR
         res="${res1},${res2}"
-        nr_op_status="$(qnwlock_at_status "$res1")"
-        lte_op_status="$(qnwlock_at_status "$res2")"
-        if [ "$nr_op_status" = "ok" ] && [ "$lte_op_status" = "ok" ]; then
+        nr_op_status="$(qnwlock_cmd_status "$res1")"
+        lte_op_status="$(qnwlock_cmd_status "$res2")"
+        if { [ "$nr_op_status" = "ok" ] || [ "$nr_op_status" = "unknown" ]; } && \
+           { [ "$lte_op_status" = "ok" ] || [ "$lte_op_status" = "unknown" ]; }; then
             rb1="$(r652_read_lock common/5g)"
             rb2="$(r652_read_lock common/lte)"
             st1="${rb1%%|*}"
             st2="${rb2%%|*}"
-            if [ "$st1" = "unlocked" ] && [ "$st2" = "unlocked" ]; then
+            [ "$nr_op_status" = "unknown" ] && [ "$st1" = "unlocked" ] && nr_op_status="ok"
+            [ "$lte_op_status" = "unknown" ] && [ "$st2" = "unlocked" ] && lte_op_status="ok"
+            if [ "$nr_op_status" = "ok" ] && [ "$lte_op_status" = "ok" ] && \
+               [ "$st1" = "unlocked" ] && [ "$st2" = "unlocked" ]; then
                 lock_verified=1
                 if r652_cell_config "$config_section" "" ""; then
                     boot_hook_saved=1
@@ -2126,9 +2152,15 @@ new_lockcell_unisoc = r'''lockcell_unisoc(){
                     boot_hook_saved=0
                     lock_status="save_failed"
                 fi
-            else
+            elif [ "$nr_op_status" = "ok" ] && [ "$lte_op_status" = "ok" ]; then
                 lock_verified=0
                 lock_status="unverified"
+            elif [ "$nr_op_status" = "ok" ] || [ "$lte_op_status" = "ok" ]; then
+                lock_verified=0
+                lock_status="partial"
+            else
+                lock_verified=0
+                lock_status="unknown"
             fi
         elif [ "$nr_op_status" = "ok" ] || [ "$lte_op_status" = "ok" ]; then
             lock_verified=0
@@ -2168,13 +2200,13 @@ new_lockcell_unisoc = r'''lockcell_unisoc(){
             lockcell_boot_cmd="AT+QNWLOCK=\"common/lte\",1,$arfcn,$pci"
         fi
         res="$(cmd_qnwlock_set "$at_port" "$domain" "1,$arfcn,$pci")" || res=ERROR
-        st1="$(qnwlock_at_status "$res")"
-        if [ "$st1" != "ok" ]; then
+        st1="$(qnwlock_cmd_status "$res")"
+        if [ "$st1" != "ok" ] && [ "$st1" != "unknown" ]; then
             lock_verified=0
             lock_status="$st1"
             return 0
         fi
-        # Stage 2: Readback confirmation
+        # Stage 2: Single read-only readback confirmation (never re-sends lock command)
         rb1="$(r652_read_lock "$domain")"
         rb_state="${rb1%%|*}"
         rb_pairs="$(printf '%s\n' "$rb1" | cut -d'|' -f4)"
@@ -2201,6 +2233,9 @@ new_lockcell_unisoc = r'''lockcell_unisoc(){
                     lock_status="save_failed"
                 fi
             fi
+        elif [ "$st1" = "unknown" ]; then
+            lock_verified=0
+            lock_status="unknown"
         else
             lock_verified=0
             lock_status="unverified"
