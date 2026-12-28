@@ -1,5 +1,5 @@
 #!/bin/sh
-# R652 (M01K43/M01K44) LED status daemon (Run #10)
+# R652 (M01K43/M01K44) LED status daemon (Run #12)
 # Top status LED: blue:status (GPIO 5) + red:status-1 (GPIO 6), toggleable via Alive LED Switch (GPIO 7)
 # 4G/5G signal LEDs: 5G Blue (GPIO 11), 5G Yellow (GPIO 12), 4G Blue (GPIO 13), 4G Yellow (GPIO 10)
 
@@ -21,9 +21,21 @@ LAST_SIG_RAT="NONE"
 LAST_SIG_QUAL=""
 SIG_STALE_COUNT=0
 
+CACHED_KEY=""
+CACHED_SEC_PORT=""
+CACHED_FAILS=0
+FALLBACK_PROBES=0
+POLL_RAW=""
+
+for _led in "$LED_TOP_BLUE" "$LED_TOP_RED" "$LED_4G_YELLOW" "$LED_5G_BLUE" "$LED_5G_YELLOW" "$LED_4G_BLUE"; do
+	[ -d "$_led" ] && echo none > "$_led/trigger" 2>/dev/null
+done
+
 set_led() {
-	local dir="$1" val="$2"
+	local dir="$1" val="$2" cur=""
 	[ -d "$dir" ] || return 0
+	read -r cur < "$dir/brightness" 2>/dev/null || cur=""
+	[ "$cur" = "$val" ] && return 0
 	echo none > "$dir/trigger" 2>/dev/null
 	echo "$val" > "$dir/brightness" 2>/dev/null
 }
@@ -58,11 +70,7 @@ is_valid_rsrp() {
 }
 
 set_signal_leds() {
-	local rat="$1" rsrp="$2" qual=""
-	set_led "$LED_4G_BLUE" 0
-	set_led "$LED_4G_YELLOW" 0
-	set_led "$LED_5G_BLUE" 0
-	set_led "$LED_5G_YELLOW" 0
+	local rat="$1" rsrp="$2" qual="" target="" led
 
 	# Hysteresis: upgrade to good at >= -92 dBm, downgrade to fair at <= -98 dBm
 	if is_valid_rsrp "$rsrp"; then
@@ -83,43 +91,94 @@ set_signal_leds() {
 	5G)
 		LAST_SIG_RAT="5G"
 		if [ "$qual" = "good" ]; then
-			set_led "$LED_5G_BLUE" 1
+			target="$LED_5G_BLUE"
 		else
-			set_led "$LED_5G_YELLOW" 1
+			target="$LED_5G_YELLOW"
 		fi
 		;;
 	4G)
 		LAST_SIG_RAT="4G"
 		if [ "$qual" = "good" ]; then
-			set_led "$LED_4G_BLUE" 1
+			target="$LED_4G_BLUE"
 		else
-			set_led "$LED_4G_YELLOW" 1
+			target="$LED_4G_YELLOW"
 		fi
 		;;
 	*)
 		LAST_SIG_RAT="NONE"
 		LAST_SIG_QUAL=""
+		target=""
+		;;
+	esac
+
+	for led in "$LED_4G_BLUE" "$LED_4G_YELLOW" "$LED_5G_BLUE" "$LED_5G_YELLOW"; do
+		[ "$led" = "$target" ] || set_led "$led" 0
+	done
+	[ -n "$target" ] && set_led "$target" 1
+}
+
+find_active_modem_section() {
+	local s st ap fallback=""
+	for s in $(uci -q show qmodem 2>/dev/null | sed -n 's/^qmodem\.\([^.=]*\)=modem-device$/\1/p'); do
+		ap="$(uci -q get "qmodem.${s}.at_port" 2>/dev/null)"
+		[ -n "$ap" ] || continue
+		[ -z "$fallback" ] && fallback="$s"
+		st="$(uci -q get "qmodem.${s}.state" 2>/dev/null)"
+		if [ "$st" != "disabled" ]; then
+			printf '%s\n' "$s"
+			return 0
+		fi
+	done
+	if [ -n "$fallback" ]; then
+		printf '%s\n' "$fallback"
+		return 0
+	fi
+	return 1
+}
+
+in_word_list() {
+	local needle="$1" list="$2" item
+	for item in $list; do
+		[ "$item" = "$needle" ] && return 0
+	done
+	return 1
+}
+
+list_sysfs_at_candidates() {
+	# Dedicated Quectel/Unisoc USB AT interfaces (bInterfaceNumber 04/05 != primary) under modem sysfs path
+	local mpath="${1%/}" primary="$2" ifc ifnum tty_dir tty_name cand out=""
+	[ -n "$mpath" ] && [ -d "$mpath" ] || return 0
+	for ifc in "$mpath"/*:*; do
+		[ -d "$ifc" ] || continue
+		[ -f "$ifc/bInterfaceNumber" ] || continue
+		read -r ifnum < "$ifc/bInterfaceNumber" 2>/dev/null || ifnum=""
+		case "$ifnum" in
+		04|05)
+			for tty_dir in "$ifc"/ttyUSB* "$ifc"/ttyACM* "$ifc"/tty/ttyUSB* "$ifc"/tty/ttyACM*; do
+				[ -d "$tty_dir" ] || continue
+				tty_name="${tty_dir##*/}"
+				cand="/dev/$tty_name"
+				if [ "$cand" != "$primary" ] && [ -c "$cand" ] && ! in_word_list "$cand" "$out"; then
+					out="${out:+$out }$cand"
+				fi
+			done
+			;;
+		esac
+	done
+	printf '%s\n' "$out"
+}
+
+is_valid_at_reply() {
+	case "$1" in
+	*+QENG:*) return 0 ;;
+	*)
+		printf '%s\n' "$1" | tr -d '\r' | grep -qx '[[:space:]]*OK[[:space:]]*'
 		;;
 	esac
 }
 
-find_secondary_at_port() {
-	local primary valid p
-	primary="$(uci -q get qmodem.@modem-device[0].at_port 2>/dev/null)"
-	[ -n "$primary" ] || return 1
-	valid="$(uci -q get qmodem.@modem-device[0].valid_at_ports 2>/dev/null)"
-	for p in $valid; do
-		if [ "$p" != "$primary" ] && [ -c "$p" ]; then
-			echo "$p"
-			return 0
-		fi
-	done
-	# Do not preempt primary AT port when only one AT port exists
-	return 1
-}
-
 query_servingcell() {
-	local port="$1" port_key="" lockfile="" out="" rc=0
+	local port="$1" timeout="${2:-3}" port_key="" lockfile="" out=""
 	[ -c "$port" ] || return 1
 	# Match QModem modem_util.sh at() lock naming: /var/lock/qmodem-at-<port_key>.lock
 	port_key="$(printf '%s' "$port" | tr -c 'A-Za-z0-9_' '_')"
@@ -130,15 +189,115 @@ query_servingcell() {
 			exec 6>"$lockfile"
 			flock -n 6 || { echo "__BUSY__"; exit 0; }
 			if command -v tom_modem >/dev/null 2>&1; then
-				tom_modem -u -d "$port" -o a -t 3 -c 'AT+QENG="servingcell"' 2>/dev/null
+				tom_modem -u -d "$port" -o a -t "$timeout" -c 'AT+QENG="servingcell"' 2>/dev/null
 			elif command -v sms_tool >/dev/null 2>&1; then
-				sms_tool -d "$port" -t 3 at 'AT+QENG="servingcell"' 2>/dev/null
+				sms_tool -d "$port" -t "$timeout" at 'AT+QENG="servingcell"' 2>/dev/null
 			fi
 		)"
 	else
 		return 1
 	fi
 	printf '%s\n' "$out"
+}
+
+poll_secondary_servingcell() {
+	# Must run directly in main shell (never inside $(...)) so CACHED_* state persists in RAM.
+	# Never touches primary at_port (zero contention with qmodem_smsd / modem_dial / lockcell).
+	local sec primary mpath devnum="" cur_key valid p prio_cands ports raw=""
+	POLL_RAW=""
+	sec="$(find_active_modem_section)" || return 1
+	primary="$(uci -q get "qmodem.${sec}.at_port" 2>/dev/null)"
+	[ -n "$primary" ] || return 1
+	mpath="$(uci -q get "qmodem.${sec}.path" 2>/dev/null)"
+	mpath="${mpath%/}"
+	if [ -n "$mpath" ] && [ -f "$mpath/devnum" ]; then
+		read -r devnum < "$mpath/devnum" 2>/dev/null || devnum=""
+	fi
+	cur_key="${sec}|${primary}|${mpath}|${devnum}"
+	if [ "$cur_key" != "$CACHED_KEY" ]; then
+		CACHED_KEY="$cur_key"
+		CACHED_SEC_PORT=""
+		CACHED_FAILS=0
+		FALLBACK_PROBES=0
+	fi
+
+	# 1. Fast path: in-memory cached secondary AT port (zero discovery overhead)
+	if [ -n "$CACHED_SEC_PORT" ]; then
+		if [ "$CACHED_SEC_PORT" != "$primary" ] && [ -c "$CACHED_SEC_PORT" ]; then
+			raw="$(query_servingcell "$CACHED_SEC_PORT" 3)"
+			if [ "$raw" = "__BUSY__" ]; then
+				POLL_RAW="$raw"
+				return 0
+			elif is_valid_at_reply "$raw"; then
+				CACHED_FAILS=0
+				POLL_RAW="$raw"
+				return 0
+			fi
+			CACHED_FAILS=$((CACHED_FAILS + 1))
+			if [ "$CACHED_FAILS" -lt 3 ]; then
+				return 1
+			fi
+		fi
+		CACHED_SEC_PORT=""
+		CACHED_FAILS=0
+	fi
+
+	# 2. UCI valid_at_ports secondary port (when modem_scand recorded >=2 AT ports)
+	valid="$(uci -q get "qmodem.${sec}.valid_at_ports" 2>/dev/null)"
+	for p in $valid; do
+		if [ "$p" != "$primary" ] && [ -c "$p" ]; then
+			raw="$(query_servingcell "$p" 3)"
+			if [ "$raw" = "__BUSY__" ]; then
+				CACHED_SEC_PORT="$p"
+				CACHED_FAILS=0
+				POLL_RAW="$raw"
+				return 0
+			elif is_valid_at_reply "$raw"; then
+				CACHED_SEC_PORT="$p"
+				CACHED_FAILS=0
+				POLL_RAW="$raw"
+				return 0
+			fi
+		fi
+	done
+
+	# 3. Sysfs dedicated AT sibling discovery (USB bInterfaceNumber 04/05, e.g. RM500U-CNV ttyUSB2/ttyUSB3)
+	#    Cures cold-boot race where modem_scand missed the sibling AT port due to early boot URCs.
+	prio_cands="$(list_sysfs_at_candidates "$mpath" "$primary")"
+	for p in $prio_cands; do
+		in_word_list "$p" "$valid" && continue
+		raw="$(query_servingcell "$p" 2)"
+		if [ "$raw" = "__BUSY__" ]; then
+			POLL_RAW="$raw"
+			return 0
+		elif is_valid_at_reply "$raw"; then
+			CACHED_SEC_PORT="$p"
+			CACHED_FAILS=0
+			logger -t r652-led "Discovered secondary AT port $p (primary=$primary, section=$sec)"
+			POLL_RAW="$raw"
+			return 0
+		fi
+	done
+
+	# 4. Bounded generic sibling fallback (only when no USB 04/05 sibling exists; max 2 sweeps per USB devnum)
+	if [ -z "$prio_cands" ] && [ "$FALLBACK_PROBES" -lt 2 ]; then
+		FALLBACK_PROBES=$((FALLBACK_PROBES + 1))
+		ports="$(uci -q get "qmodem.${sec}.ports" 2>/dev/null)"
+		for p in $ports; do
+			[ "$p" != "$primary" ] && [ -c "$p" ] || continue
+			in_word_list "$p" "$valid" && continue
+			raw="$(query_servingcell "$p" 2)"
+			if is_valid_at_reply "$raw"; then
+				CACHED_SEC_PORT="$p"
+				CACHED_FAILS=0
+				logger -t r652-led "Discovered fallback secondary AT port $p (primary=$primary, section=$sec)"
+				POLL_RAW="$raw"
+				return 0
+			fi
+		done
+	fi
+
+	return 1
 }
 
 check_online() {
@@ -221,9 +380,8 @@ while true; do
 	fi
 	set_top_led "$LAST_NET_STATE"
 
-	at_port="$(find_secondary_at_port || true)"
-	if [ -n "$at_port" ]; then
-		raw="$(query_servingcell "$at_port")"
+	if poll_secondary_servingcell; then
+		raw="$POLL_RAW"
 		if [ "$raw" = "__BUSY__" ] || [ -z "$raw" ]; then
 			SIG_STALE_COUNT=$((SIG_STALE_COUNT + 1))
 			if [ "$SIG_STALE_COUNT" -ge 4 ]; then
