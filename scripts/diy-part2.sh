@@ -788,6 +788,598 @@ must_replace(
 )
 
 # ==============================================================================
+# 2b. tom_modem/src/operations.c: Hardened AT+CMGL=4 -> AT+CPMS? + AT+CMGR fallback
+#     - Cures Unisoc RM500U-CNV ~4 KiB AT+CMGL stall when >~12-15 SMS accumulate
+#     - Enforces post-CMGL serial resync, monotonic time budget, consecutive timeout
+#       abort, empty-slot vs comm-error distinction, strict 3GPP PDU hex/length
+#       validation, and full-scan completeness (never triggers sms_db_finish_scan
+#       on partial reads)
+# ==============================================================================
+TOM_OPS_C = "feeds/qmodem/application/tom_modem/src/operations.c"
+must_replace(
+    TOM_OPS_C,
+    '#include "operations.h"',
+    """#include "operations.h"
+#include <ctype.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>""",
+    "tom_modem operations.c standard headers for SMS fallback"
+)
+
+old_tom_sms_read = """int sms_read(PROFILE_T *profile, void *transport_ptr)
+{
+    transport_t *transport = (transport_t *)transport_ptr;
+    SMS_T *sms_list[SMS_LIST_SIZE];
+    SMS_T *sms;
+    char *response_text = NULL;
+    int result;
+
+    // Set PDU format
+    result = transport_send_at_with_response(transport, profile, SET_PDU_FORMAT, "OK", 0, NULL);
+    if (result != SUCCESS)
+    {
+        dbg_msg("Error setting PDU format, error code: %d", result);
+        return result;
+    }
+    dbg_msg("Set PDU format success");
+
+    // Read all SMS
+    result = transport_send_at_with_response(transport, profile, READ_ALL_SMS, "OK", 0, &response_text);
+    if (result != SUCCESS)
+    {
+        dbg_msg("Error reading SMS, error code: %d", result);
+        return result;
+    }"""
+
+new_tom_sms_read = """#define R652_SMS_FB_DEFAULT_BUDGET_MS 8500
+#define R652_SMS_FB_CMD_TIMEOUT_SEC   1
+#define R652_SMS_FB_MAX_CONSEC_ERR    3
+#define R652_SMS_FB_RESYNC_TRIES      3
+#define R652_SMS_FB_MAX_SLOTS         500
+
+static int64_t fb_monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+static int64_t fb_budget_ms(void)
+{
+    const char *env = getenv("TOM_MODEM_FB_BUDGET_MS");
+    if (env && *env)
+    {
+        long v = strtol(env, NULL, 10);
+        if (v >= 50 && v <= 12000)
+            return (int64_t)v;
+    }
+    return R652_SMS_FB_DEFAULT_BUDGET_MS;
+}
+
+static void fb_free_sms_list(SMS_T **sms_list, int count)
+{
+    for (int i = 0; i < count; i++)
+    {
+        if (sms_list[i])
+        {
+            destroy_sms(sms_list[i]);
+            sms_list[i] = NULL;
+        }
+    }
+}
+
+static void fb_trim_span(const char *s, size_t len, const char **out_start, size_t *out_len)
+{
+    while (len > 0 && (*s == ' ' || *s == '\\t' || *s == '\\r' || *s == '\\n'))
+    {
+        s++;
+        len--;
+    }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\\t' || s[len - 1] == '\\r' || s[len - 1] == '\\n'))
+        len--;
+    *out_start = s;
+    *out_len = len;
+}
+
+static int fb_hex_byte(const char *p)
+{
+    int hi, lo;
+    unsigned char c0 = (unsigned char)p[0], c1 = (unsigned char)p[1];
+    if (!isxdigit(c0) || !isxdigit(c1))
+        return -1;
+    hi = isdigit(c0) ? (c0 - '0') : (tolower(c0) - 'a' + 10);
+    lo = isdigit(c1) ? (c1 - '0') : (tolower(c1) - 'a' + 10);
+    return (hi << 4) | lo;
+}
+
+static int fb_is_all_hex(const char *s, size_t len)
+{
+    if (len == 0)
+        return 0;
+    for (size_t i = 0; i < len; i++)
+    {
+        if (!isxdigit((unsigned char)s[i]))
+            return 0;
+    }
+    return 1;
+}
+
+static void fb_inspect_at_lines(const char *resp, int *has_ok, int *has_err, int *cms_code,
+                                int *has_cmgl, int *has_long_hex, int *echo_cmgr_idx)
+{
+    *has_ok = 0;
+    *has_err = 0;
+    *cms_code = -1;
+    *has_cmgl = 0;
+    *has_long_hex = 0;
+    *echo_cmgr_idx = -1;
+    if (!resp)
+        return;
+
+    const char *p = resp;
+    while (*p)
+    {
+        const char *eol = strpbrk(p, "\\r\\n");
+        size_t raw_len = eol ? (size_t)(eol - p) : strlen(p);
+        const char *line = NULL;
+        size_t len = 0;
+        fb_trim_span(p, raw_len, &line, &len);
+
+        if (len > 0)
+        {
+            if (len == 2 && strncmp(line, "OK", 2) == 0)
+                *has_ok = 1;
+            else if ((len == 5 && strncmp(line, "ERROR", 5) == 0) ||
+                     (len == 10 && strncmp(line, "NO CARRIER", 10) == 0) ||
+                     (len >= 11 && strncmp(line, "+CME ERROR:", 11) == 0))
+                *has_err = 1;
+            else if (len >= 11 && strncmp(line, "+CMS ERROR:", 11) == 0)
+            {
+                *has_err = 1;
+                const char *q = line + 11;
+                size_t rem = len - 11;
+                while (rem > 0 && (*q == ' ' || *q == '\\t'))
+                {
+                    q++;
+                    rem--;
+                }
+                if (rem > 0 && isdigit((unsigned char)*q))
+                {
+                    int code = 0;
+                    while (rem > 0 && isdigit((unsigned char)*q))
+                    {
+                        code = code * 10 + (*q - '0');
+                        q++;
+                        rem--;
+                    }
+                    *cms_code = code;
+                }
+            }
+            else if (len >= 6 && strncmp(line, "+CMGL:", 6) == 0)
+                *has_cmgl = 1;
+            else if (len >= 8 && strncmp(line, "AT+CMGR=", 8) == 0)
+            {
+                const char *q = line + 8;
+                size_t rem = len - 8;
+                if (rem > 0 && rem <= 6)
+                {
+                    int v = 0, valid = 1;
+                    for (size_t k = 0; k < rem; k++)
+                    {
+                        if (!isdigit((unsigned char)q[k]))
+                        {
+                            valid = 0;
+                            break;
+                        }
+                        v = v * 10 + (q[k] - '0');
+                    }
+                    if (valid)
+                        *echo_cmgr_idx = v;
+                }
+            }
+            else if (len >= 32 && fb_is_all_hex(line, len))
+                *has_long_hex = 1;
+        }
+
+        if (!eol)
+            break;
+        p = eol + 1;
+        while (*p == '\\r' || *p == '\\n')
+            p++;
+    }
+}
+
+static int fb_resync_after_cmgl(PROFILE_T *fb_prof, transport_t *transport, int64_t deadline_ms)
+{
+    for (int attempt = 0; attempt < R652_SMS_FB_RESYNC_TRIES; attempt++)
+    {
+        if (fb_monotonic_ms() >= deadline_ms)
+            return COMM_ERROR;
+        char *resp = NULL;
+        int rc = transport_send_at_with_response(transport, fb_prof, SET_PDU_FORMAT, NULL, 0, &resp);
+        int has_ok = 0, has_err = 0, cms = -1, has_cmgl = 0, has_hex = 0, echo_idx = -1;
+        if (rc == SUCCESS && resp)
+            fb_inspect_at_lines(resp, &has_ok, &has_err, &cms, &has_cmgl, &has_hex, &echo_idx);
+        int clean = (rc == SUCCESS && resp && has_ok && !has_err && !has_cmgl && !has_hex &&
+                     strstr(resp, "+CMGR:") == NULL);
+        if (resp)
+            free(resp);
+        if (clean)
+            return SUCCESS;
+    }
+    dbg_msg("Fallback SMS resync failed after %d attempts", R652_SMS_FB_RESYNC_TRIES);
+    return COMM_ERROR;
+}
+
+static int fb_query_cpms(PROFILE_T *fb_prof, transport_t *transport, int *used_out, int *total_out)
+{
+    char *resp = NULL;
+    int rc = transport_send_at_with_response(transport, fb_prof, "AT+CPMS?", NULL, 0, &resp);
+    if (rc != SUCCESS || !resp)
+    {
+        if (resp)
+            free(resp);
+        return COMM_ERROR;
+    }
+    int has_ok = 0, has_err = 0, cms = -1, has_cmgl = 0, has_hex = 0, echo_idx = -1;
+    fb_inspect_at_lines(resp, &has_ok, &has_err, &cms, &has_cmgl, &has_hex, &echo_idx);
+    if (!has_ok || has_err || has_cmgl || has_hex)
+    {
+        free(resp);
+        return COMM_ERROR;
+    }
+    int used = -1, total = 0;
+    char *p = strstr(resp, "+CPMS:");
+    if (p)
+    {
+        char *comma = strchr(p, ',');
+        if (!comma || sscanf(comma + 1, "%d,%d", &used, &total) != 2)
+            used = -1;
+    }
+    free(resp);
+
+    if (used < 0 || total <= 0 || used > total || total > R652_SMS_FB_MAX_SLOTS || used > SMS_LIST_SIZE)
+        return COMM_ERROR;
+    *used_out = used;
+    *total_out = total;
+    return SUCCESS;
+}
+
+static int fb_validate_cmgr_pdu(const char *cmgr_hdr, size_t hdr_len, const char *pdu_str, size_t pdu_len)
+{
+    if (!cmgr_hdr || !pdu_str || hdr_len < 7 || strncmp(cmgr_hdr, "+CMGR:", 6) != 0)
+        return 0;
+    if (pdu_len < 16 || pdu_len >= SMS_PDU_STR_SIZE || (pdu_len % 2) != 0)
+        return 0;
+    if (!fb_is_all_hex(pdu_str, pdu_len))
+        return 0;
+
+    /* Extract expected TPDU octet length after last comma in +CMGR: <stat>,[<alpha>],<length> */
+    const char *last_comma = NULL;
+    for (size_t i = 0; i < hdr_len; i++)
+    {
+        if (cmgr_hdr[i] == ',')
+            last_comma = cmgr_hdr + i;
+    }
+    if (!last_comma)
+        return 0;
+    const char *lp = last_comma + 1;
+    size_t lrem = (size_t)((cmgr_hdr + hdr_len) - lp);
+    while (lrem > 0 && (*lp == ' ' || *lp == '\\t'))
+    {
+        lp++;
+        lrem--;
+    }
+    if (lrem == 0)
+        return 0;
+    int expected_tpdu = 0;
+    for (size_t i = 0; i < lrem; i++)
+    {
+        if (!isdigit((unsigned char)lp[i]))
+            return 0;
+        expected_tpdu = expected_tpdu * 10 + (lp[i] - '0');
+        if (expected_tpdu > 255)
+            return 0;
+    }
+    if (expected_tpdu < 7 || expected_tpdu > 176)
+        return 0;
+
+    int smsc_len = fb_hex_byte(pdu_str);
+    int total_octets = (int)(pdu_len / 2);
+    if (smsc_len < 0 || smsc_len > 12 || (1 + smsc_len) >= total_octets)
+        return 0;
+    int actual_tpdu = total_octets - 1 - smsc_len;
+    if (actual_tpdu != expected_tpdu && total_octets != expected_tpdu)
+        return 0;
+
+    int first_octet = fb_hex_byte(pdu_str + (1 + smsc_len) * 2);
+    if (first_octet < 0)
+        return 0;
+    int mti = first_octet & 0x03;
+    if (mti == 0)
+    {
+        /* SMS-DELIVER: 1(FO) + 1(OA_len) + 1(OA_toa) + ceil(OA_len/2) + 1(PID) + 1(DCS) + 7(SCTS) + 1(UDL) */
+        if (actual_tpdu < 13)
+            return 0;
+        int oa_digits = fb_hex_byte(pdu_str + (1 + smsc_len + 1) * 2);
+        if (oa_digits < 0 || oa_digits > 20)
+            return 0;
+        int min_deliver_len = 13 + (oa_digits + 1) / 2;
+        if (actual_tpdu < min_deliver_len)
+            return 0;
+    }
+    else if (actual_tpdu < 7)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+static int fb_extract_cmgr_pair(const char *resp, const char **hdr_out, size_t *hdr_len_out,
+                                const char **pdu_out, size_t *pdu_len_out)
+{
+    *hdr_out = NULL;
+    *hdr_len_out = 0;
+    *pdu_out = NULL;
+    *pdu_len_out = 0;
+    if (!resp)
+        return 0;
+
+    int cmgr_headers = 0;
+    const char *p = resp;
+    while (*p)
+    {
+        const char *eol = strpbrk(p, "\\r\\n");
+        size_t raw_len = eol ? (size_t)(eol - p) : strlen(p);
+        const char *line = NULL;
+        size_t len = 0;
+        fb_trim_span(p, raw_len, &line, &len);
+
+        if (len >= 6 && strncmp(line, "+CMGR:", 6) == 0)
+        {
+            cmgr_headers++;
+            *hdr_out = line;
+            *hdr_len_out = len;
+        }
+        else if (cmgr_headers == 1 && *pdu_out == NULL && len > 0)
+        {
+            *pdu_out = line;
+            *pdu_len_out = len;
+        }
+
+        if (!eol)
+            break;
+        p = eol + 1;
+        while (*p == '\\r' || *p == '\\n')
+            p++;
+    }
+    return cmgr_headers;
+}
+
+static int sms_read_by_index_fallback(PROFILE_T *profile, transport_t *transport,
+                                      SMS_T **sms_list, int *sms_count_out)
+{
+    *sms_count_out = 0;
+    int64_t deadline_ms = fb_monotonic_ms() + fb_budget_ms();
+    PROFILE_T fb_prof = *profile;
+    fb_prof.timeout = R652_SMS_FB_CMD_TIMEOUT_SEC;
+
+    /* 1. Drain any delayed residual lines after AT+CMGL=4 timeout and re-assert PDU mode */
+    if (fb_resync_after_cmgl(&fb_prof, transport, deadline_ms) != SUCCESS)
+        return COMM_ERROR;
+
+    /* 2. Query authoritative storage occupancy */
+    int used = -1, total = 0;
+    if (fb_monotonic_ms() >= deadline_ms ||
+        fb_query_cpms(&fb_prof, transport, &used, &total) != SUCCESS)
+        return COMM_ERROR;
+
+    dbg_msg("AT+CMGL=4 fallback via AT+CPMS?: used=%d total=%d", used, total);
+    if (used == 0)
+        return SUCCESS;
+
+    int sms_count = 0;
+    int occupied_found = 0;
+    int comm_failures = 0;
+    int decode_errors = 0;
+    int consec_timeouts = 0;
+    int aborted = 0;
+
+    for (int idx = 0; idx <= total && occupied_found < used; idx++)
+    {
+        if (fb_monotonic_ms() >= deadline_ms)
+        {
+            dbg_msg("Fallback SMS scan hit overall time budget at slot %d (%d/%d read)",
+                    idx, occupied_found, used);
+            aborted = 1;
+            break;
+        }
+
+        char cmd[32];
+        char *cmgr_resp = NULL;
+        snprintf(cmd, sizeof(cmd), "AT+CMGR=%d", idx);
+        int rc = transport_send_at_with_response(transport, &fb_prof, cmd, NULL, 0, &cmgr_resp);
+        if (rc != SUCCESS || !cmgr_resp)
+        {
+            if (cmgr_resp)
+                free(cmgr_resp);
+            comm_failures++;
+            consec_timeouts++;
+            if (consec_timeouts >= R652_SMS_FB_MAX_CONSEC_ERR)
+            {
+                dbg_msg("Fallback SMS scan aborted after %d consecutive transport timeouts at slot %d",
+                        consec_timeouts, idx);
+                aborted = 1;
+                break;
+            }
+            continue;
+        }
+        consec_timeouts = 0;
+
+        int has_ok = 0, has_err = 0, cms_code = -1, has_cmgl = 0, has_hex = 0, echo_idx = -1;
+        fb_inspect_at_lines(cmgr_resp, &has_ok, &has_err, &cms_code, &has_cmgl, &has_hex, &echo_idx);
+        if (has_cmgl || (echo_idx >= 0 && echo_idx != idx))
+        {
+            dbg_msg("Fallback SMS protocol desync at slot %d (has_cmgl=%d echo_idx=%d)",
+                    idx, has_cmgl, echo_idx);
+            comm_failures++;
+            aborted = 1;
+            free(cmgr_resp);
+            break;
+        }
+
+        const char *hdr = NULL, *pdu = NULL;
+        size_t hdr_len = 0, pdu_len = 0;
+        int cmgr_cnt = fb_extract_cmgr_pair(cmgr_resp, &hdr, &hdr_len, &pdu, &pdu_len);
+
+        if (cmgr_cnt == 1)
+        {
+            occupied_found++;
+            if (!has_ok || has_err || !pdu || !fb_validate_cmgr_pdu(hdr, hdr_len, pdu, pdu_len))
+            {
+                dbg_msg("Invalid or truncated CMGR PDU at slot %d (ok=%d err=%d)", idx, has_ok, has_err);
+                decode_errors++;
+            }
+            else
+            {
+                SMS_T *sms = (SMS_T *)malloc(sizeof(SMS_T));
+                if (!sms)
+                {
+                    decode_errors++;
+                }
+                else
+                {
+                    memset(sms, 0, sizeof(SMS_T));
+                    sms->sms_pdu = (char *)malloc(pdu_len + 1);
+                    sms->sender = (char *)malloc(PHONE_NUMBER_SIZE);
+                    sms->sms_text = (char *)malloc(SMS_TEXT_SIZE);
+                    if (!sms->sms_pdu || !sms->sender || !sms->sms_text)
+                    {
+                        destroy_sms(sms);
+                        decode_errors++;
+                    }
+                    else
+                    {
+                        memcpy(sms->sms_pdu, pdu, pdu_len);
+                        sms->sms_pdu[pdu_len] = '\\0';
+                        memset(sms->sender, 0, PHONE_NUMBER_SIZE);
+                        memset(sms->sms_text, 0, SMS_TEXT_SIZE);
+                        sms->sms_index = idx;
+                        if (decode_pdu(sms) > 0 && sms_count < SMS_LIST_SIZE)
+                        {
+                            sms_list[sms_count++] = sms;
+                        }
+                        else
+                        {
+                            dbg_msg("Error decoding validated PDU at slot %d", idx);
+                            destroy_sms(sms);
+                            decode_errors++;
+                        }
+                    }
+                }
+            }
+        }
+        else if (cmgr_cnt > 1)
+        {
+            dbg_msg("Unexpected multiple +CMGR headers at slot %d", idx);
+            comm_failures++;
+            aborted = 1;
+            free(cmgr_resp);
+            break;
+        }
+        else
+        {
+            /* No +CMGR header: distinguish legitimate empty slot from modem/SIM error */
+            if (has_ok && !has_err && !has_hex)
+            {
+                /* Confirmed empty slot (standard 3GPP OK without +CMGR:) */
+            }
+            else if (has_err && cms_code == 321 && idx == 0 && !has_hex)
+            {
+                /* 1-based modem reporting +CMS ERROR: 321 (invalid index) on probe slot 0 */
+            }
+            else
+            {
+                dbg_msg("Slot %d read failed without +CMGR (ok=%d err=%d cms=%d hex=%d)",
+                        idx, has_ok, has_err, cms_code, has_hex);
+                comm_failures++;
+            }
+        }
+        free(cmgr_resp);
+    }
+
+    /* 3. Strict completeness gate: never report partial reads as full scan (protects sms_db_finish_scan) */
+    if (aborted || comm_failures > 0 || decode_errors > 0 || sms_count != occupied_found)
+    {
+        dbg_msg("Fallback SMS scan incomplete (aborted=%d comm_err=%d decode_err=%d count=%d/%d)",
+                aborted, comm_failures, decode_errors, sms_count, used);
+        fb_free_sms_list(sms_list, sms_count);
+        return COMM_ERROR;
+    }
+    if (occupied_found != used)
+    {
+        int used_after = -1, total_after = 0;
+        if (fb_monotonic_ms() >= deadline_ms ||
+            fb_query_cpms(&fb_prof, transport, &used_after, &total_after) != SUCCESS ||
+            occupied_found != used_after)
+        {
+            dbg_msg("Fallback SMS count mismatch (found=%d before=%d after=%d); rejecting partial scan",
+                    occupied_found, used, used_after);
+            fb_free_sms_list(sms_list, sms_count);
+            return COMM_ERROR;
+        }
+    }
+
+    *sms_count_out = sms_count;
+    return SUCCESS;
+}
+
+int sms_read(PROFILE_T *profile, void *transport_ptr)
+{
+    transport_t *transport = (transport_t *)transport_ptr;
+    SMS_T *sms_list[SMS_LIST_SIZE];
+    SMS_T *sms;
+    char *response_text = NULL;
+    int result;
+    memset(sms_list, 0, sizeof(sms_list));
+
+    // Set PDU format
+    result = transport_send_at_with_response(transport, profile, SET_PDU_FORMAT, "OK", 0, NULL);
+    if (result != SUCCESS)
+    {
+        dbg_msg("Error setting PDU format, error code: %d", result);
+        return result;
+    }
+    dbg_msg("Set PDU format success");
+
+    // Read all SMS (with complete-only per-index AT+CMGR fallback when AT+CMGL=4 stalls above ~4 KiB)
+    result = transport_send_at_with_response(transport, profile, READ_ALL_SMS, "OK", 0, &response_text);
+    if (result != SUCCESS)
+    {
+        int fb_count = 0;
+        dbg_msg("AT+CMGL=4 failed (code %d), trying verified AT+CMGR fallback", result);
+        if (response_text)
+        {
+            free(response_text);
+            response_text = NULL;
+        }
+        if (sms_read_by_index_fallback(profile, transport, sms_list, &fb_count) == SUCCESS)
+        {
+            display_sms_in_json(sms_list, fb_count);
+            fb_free_sms_list(sms_list, fb_count);
+            dbg_msg("Read SMS success via complete AT+CMGR fallback (%d messages)", fb_count);
+            return SUCCESS;
+        }
+        dbg_msg("Error reading SMS, error code: %d", result);
+        return result;
+    }"""
+
+must_replace(TOM_OPS_C, old_tom_sms_read, new_tom_sms_read, "tom_modem hardened AT+CMGL=4 -> complete-only AT+CMGR fallback")
+
+# ==============================================================================
 # 3. qmodem-settings & modem_hook.sh (A3):
 #    Bind lockcell_boot_hook execution to real hardware enumeration token
 #    (USB busnum:devnum + verified IMSI) and abort if lease lost
